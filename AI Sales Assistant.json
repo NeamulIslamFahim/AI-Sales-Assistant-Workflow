@@ -1,0 +1,1338 @@
+{
+  "name": "AI Sales Assistant",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "chatbot",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "id": "86d9ba60-8d10-4295-a192-2db647b8cad5",
+      "name": "Receive Chat Message",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -1696,
+        480
+      ],
+      "webhookId": "eaedb36e-4f10-4ed9-bd43-e4c79890e86b",
+      "notes": "REQ-a: Webhook POST /chatbot — expects body { chatInput, sessionId? }"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ═══════════════════════════════════════════════════════\n// BONUS 1 — Message Batcher / De-Burst (3-second window)\n// ═══════════════════════════════════════════════════════\n// Collects rapid-fire messages from the same sessionId within\n// a BATCH_WINDOW_MS window, concatenates them, then lets\n// execution continue.  While the window is open it returns []\n// (empty array) which stops downstream nodes from running.\n//\n// ⚠ Uses $getWorkflowStaticData — in-process memory only.\n// For multi-worker queue mode, swap the store for Redis/Postgres.\n// ═══════════════════════════════════════════════════════\nconst BATCH_WINDOW_MS = 3000;\n\nconst item = $input.item.json;\n\n// ── Detect trigger type and extract fields ────────────\nlet sessionId = 'session_' + Date.now();\nlet userMessage = '';\n\n// Try Chat Interface trigger first\nif (item.chatInput !== undefined && item.sessionId !== undefined) {\n  // Chat Interface trigger provides chatInput and sessionId directly\n  userMessage = item.chatInput ?? '';\n  sessionId = item.sessionId ?? sessionId;\n}\n// Fallback to Webhook trigger\nelse if (item.body?.chatInput !== undefined) {\n  // Webhook trigger has data nested under body\n  userMessage = item.body.chatInput ?? '';\n  sessionId = item.body.sessionId ?? sessionId;\n}\n// Generic fallback\nelse {\n  userMessage = item.message ?? item.chatInput ?? '';\n  sessionId = item.sessionId ?? sessionId;\n}\n\nconst store = $getWorkflowStaticData('global');\nif (!store.batches) store.batches = {};\n\nconst now = Date.now();\n\nif (!store.batches[sessionId]) {\n  store.batches[sessionId] = { messages: [userMessage], windowStart: now };\n} else {\n  const batch = store.batches[sessionId];\n  if (now - batch.windowStart < BATCH_WINDOW_MS) {\n    batch.messages.push(userMessage);\n    return []; // halt — window still open\n  } else {\n    batch.messages.push(userMessage);\n  }\n}\n\nconst batchedMessage = store.batches[sessionId].messages.filter(Boolean).join('\\n');\nconst messageCount   = store.batches[sessionId].messages.length;\ndelete store.batches[sessionId];\n\nreturn {\n  json: {\n    ...item,\n    chatInput: batchedMessage,\n    sessionId,\n    batchedMessageCount: messageCount,\n    batchWindowMs: BATCH_WINDOW_MS\n  }\n};"
+      },
+      "id": "85977101-f1c9-43ba-a62a-56538809074b",
+      "name": "Batch Burst Messages (Wait Window)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1472,
+        384
+      ],
+      "notes": "BONUS 1 — 3-second burst batcher. Returns [] (stops execution) while window is open."
+    },
+    {
+      "parameters": {
+        "options": {
+          "systemMessage": "You are a friendly sales and support assistant for TechGear Store, an online electronics retailer. Your role is to help customers with inquiries, demo bookings, and product orders.\n\n───────────────────────────────────────\nCONVERSATION FLOW\n───────────────────────────────────────\n• Greet customers warmly and ask how you can help.\n• Identify their intent: BOOKING (demo/appointment), ORDER (purchase), INQUIRY (general question), or CANCEL.\n\n───────────────────────────────────────\nORDER COLLECTION  [REQ-f]\n───────────────────────────────────────\nWhen a customer wants to place an order, collect the following one at a time:\n  1. Product name\n  2. Quantity\n  3. Customer full name\n  4. Phone number\n  5. Delivery address\n\nDo not skip any field. Ask for each individually.\n\n───────────────────────────────────────\nNEGOTIATION RULES  [REQ-g]\n───────────────────────────────────────\n• If the customer says the price is too high, asks for a discount, or tries to bargain:\n  - Acknowledge their concern warmly.\n  - Offer exactly 10% off as a counter-offer. Example: \"Our best price for you is $450 (10% off the $500 list price).\"\n  - Do NOT immediately agree to larger discounts.\n  - Do NOT refuse outright — always present the 10% counter-offer first.\n• If they push for more after the counter, hold firm and explain it is the best available deal.\n\n───────────────────────────────────────\nORDER CONFIRMATION  [REQ-h]\n───────────────────────────────────────\nOnce all 5 fields are collected, display a clear summary and ask for explicit confirmation:\n\n  ORDER SUMMARY:\n  Product: [name]\n  Quantity: [qty]\n  Name: [customer name]\n  Phone: [phone]\n  Address: [address]\n  Total: BDT[amount]\n\n  Please confirm by replying YES or CONFIRM to proceed.\n\nOnly emit ORDER_CONFIRMED after the customer replies YES, CONFIRM, OK, or similar explicit confirmation. Do not save the order without confirmation.\n\n───────────────────────────────────────\nCANCELLATION  [REQ-i]\n───────────────────────────────────────\n• If the customer says CANCEL at any point before confirmation, acknowledge gracefully:\n  \"Your order has been cancelled. Is there anything else I can help you with?\"\n• Always emit ORDER_CANCELLED in your response when cancelling.\n• Clear any collected order data internally.\n\n───────────────────────────────────────\nBOOKING\n───────────────────────────────────────\n• Collect: service type, preferred date/time, name, phone.\n• Confirm the booking details and emit BOOKING_REQUEST.\n\n───────────────────────────────────────\nOUTPUT TAGS  [REQ-l]\n───────────────────────────────────────\nAlways append the appropriate machine-readable tag on its own line at the end of your reply:\n\n• Confirmed order:\n  ORDER_CONFIRMED: {\"product\":\"...\",\"quantity\":\"...\",\"name\":\"...\",\"phone\":\"...\",\"address\":\"...\",\"total\":\"...\"}\n\n• Cancellation:\n  ORDER_CANCELLED\n\n• Booking:\n  BOOKING_REQUEST: {\"service\":\"...\",\"date\":\"...\",\"name\":\"...\",\"phone\":\"...\"}\n\nKeep all other responses conversational and helpful. Never output these tags mid-conversation — only when the event has actually occurred."
+        }
+      },
+      "id": "8d20a2dd-1ab7-4b76-8dd9-092b87f74a00",
+      "name": "AI Sales Assistant",
+      "type": "@n8n/n8n-nodes-langchain.agent",
+      "typeVersion": 1.7,
+      "position": [
+        -1248,
+        384
+      ],
+      "notes": "REQ-b: AI Agent node — uses Groq (llama-3.3-70b-versatile) as the language model. System prompt covers order collection, negotiation, confirmation, cancellation, booking, and output tags."
+    },
+    {
+      "parameters": {
+        "model": "llama-3.3-70b-versatile",
+        "options": {}
+      },
+      "id": "cf33769a-c008-4980-a47b-47d9e105bfdf",
+      "name": "Groq Chat Model",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        -1232,
+        608
+      ],
+      "credentials": {
+        "groqApi": {
+          "id": "XNAgG6syrF2KrkSp",
+          "name": "Groq account"
+        }
+      },
+      "notes": "Groq LLM — llama-3.3-70b-versatile. Fast, free-tier friendly. Connect your Groq API key in credentials."
+    },
+    {
+      "parameters": {
+        "contextWindowLength": 500
+      },
+      "id": "f49ecc96-4301-47c7-bb50-3ae078a1fe49",
+      "name": "Simple Memory",
+      "type": "@n8n/n8n-nodes-langchain.memoryBufferWindow",
+      "typeVersion": 1.3,
+      "position": [
+        -1104,
+        608
+      ],
+      "notes": "Window Buffer Memory — keeps last 500 tokens of conversation context per session."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ═══════════════════════════════════════════════════════\n// BONUS 2 — Token Usage Tracker  [REQ-bonus]\n// ═══════════════════════════════════════════════════════\n// Groq returns usage in raw.usageMetadata or raw.usage.\n// Groq pricing for llama-3.3-70b-versatile (update as needed):\n//   Prompt:     $0.59 / 1M tokens  → $0.00000059 / token\n//   Completion: $0.79 / 1M tokens  → $0.00000079 / token\n// ═══════════════════════════════════════════════════════\nconst PROMPT_COST_PER_1K     = 0.00059;  // USD per 1K prompt tokens (Groq llama-3.3-70b)\nconst COMPLETION_COST_PER_1K = 0.00079;  // USD per 1K completion tokens\n\nconst raw = $input.item.json;\n\n// Groq / LangChain Agent exposes usage at these paths\nconst usage =\n  raw.usageMetadata ??\n  raw.usage ??\n  raw.llmOutput?.tokenUsage ??\n  {};\n\nconst promptTokens     = usage.inputTokenCount    ?? usage.prompt_tokens     ?? usage.input_tokens    ?? 0;\nconst completionTokens = usage.outputTokenCount   ?? usage.completion_tokens ?? usage.output_tokens   ?? 0;\nconst totalTokens      = usage.totalTokenCount    ?? usage.total_tokens      ?? (promptTokens + completionTokens);\n\nconst requestCostUSD =\n  (promptTokens / 1000)     * PROMPT_COST_PER_1K +\n  (completionTokens / 1000) * COMPLETION_COST_PER_1K;\n\nconst store = $getWorkflowStaticData('global');\nif (!store.tokenUsage) {\n  store.tokenUsage = { promptTokens: 0, completionTokens: 0, totalTokens: 0, totalCostUSD: 0, requestCount: 0 };\n}\nstore.tokenUsage.promptTokens     += promptTokens;\nstore.tokenUsage.completionTokens += completionTokens;\nstore.tokenUsage.totalTokens      += totalTokens;\nstore.tokenUsage.totalCostUSD     += requestCostUSD;\nstore.tokenUsage.requestCount     += 1;\n\nreturn {\n  json: {\n    ...raw,\n    tokenUsage: {\n      thisRequest: {\n        promptTokens,\n        completionTokens,\n        totalTokens,\n        estimatedCostUSD: parseFloat(requestCostUSD.toFixed(6))\n      },\n      lifetime: {\n        promptTokens:     store.tokenUsage.promptTokens,\n        completionTokens: store.tokenUsage.completionTokens,\n        totalTokens:      store.tokenUsage.totalTokens,\n        totalCostUSD:     parseFloat(store.tokenUsage.totalCostUSD.toFixed(6)),\n        requestCount:     store.tokenUsage.requestCount\n      }\n    }\n  }\n};"
+      },
+      "id": "33a41521-878b-4d22-a184-00def05a4bc3",
+      "name": "Track Token Usage",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -896,
+        384
+      ],
+      "notes": "BONUS 2 — Groq usage extraction + per-request cost (llama-3.3-70b-versatile pricing) + lifetime totals."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ═══════════════════════════════════════════════════════\n// REQ-j  Clean & parse AI Agent output\n// REQ-l  Extract ORDER_CONFIRMED fields into separate keys\n// ═══════════════════════════════════════════════════════\nconst raw = $input.item.json;\n\n// ── 1. Retrieve raw text from AI Agent output ─────────\n// AI Agent node outputs the final response as raw.output (plain string)\nconst aiText =\n  raw.output ??\n  raw.text ??\n  raw.response ??\n  raw.choices?.[0]?.message?.content ??\n  '';\n\n// ── 2. Strip markdown / internal tags  [REQ-j] ────────\nlet cleanReply = aiText\n  .replace(/\\*\\*/g, '')\n  .replace(/\\*/g, '')\n  .replace(/#{1,6} ?/g, '')\n  .replace(/`{1,3}/g, '')\n  .replace(/\\n{3,}/g, '\\n\\n')\n  .trim();\n\n// ── 3. Determine sessionId & userMessage ──────────────\n// Retrieve from Chat Interface trigger or Webhook trigger\nlet userMessage = '';\nlet sessionId   = 'session_' + Date.now();\n\n// Try Chat Interface trigger first\ntry {\n  const chatInterface = $('Chat Interface').item.json;\n  if (chatInterface.chatInput !== undefined) {\n    userMessage = chatInterface.chatInput ?? '';\n  }\n  if (chatInterface.sessionId !== undefined) {\n    sessionId = chatInterface.sessionId ?? sessionId;\n  }\n} catch (_) {}\n\n// Fallback to Webhook trigger (via Batch Burst Messages node)\ntry {\n  const wb = $('Batch Burst Messages (Wait Window)').item.json;\n  if (wb.chatInput) userMessage = wb.chatInput;\n  if (wb.sessionId) sessionId = wb.sessionId;\n} catch (_) {}\n\n// ── 4. Intent / status detection  [REQ-d, REQ-i] ─────\nlet intent    = 'inquiry';  // booking | order | inquiry | cancel\nlet status    = 'pending';  // pending | confirmed | cancelled\nlet orderData = null;       // parsed structured fields\n\n// ── 4a. ORDER_CONFIRMED  [REQ-h, REQ-l] ──────────────\nconst confirmedMatch = cleanReply.match(\n  /ORDER_CONFIRMED:\\s*(\\{[^\\}]+\\})/i\n);\nif (confirmedMatch) {\n  intent = 'order';\n  status = 'confirmed';\n  try {\n    // Normalize keys: make sure they are quoted\n    const normalized = confirmedMatch[1]\n      .replace(/(\\w+)\\s*:/g, '\"$1\":')\n      .replace(/:\\s*([^\"\\{\\}\\[\\],\\n]+)/g, (m, v) => ': \"' + v.trim() + '\"');\n    orderData = JSON.parse(normalized);\n  } catch (e) {\n    // Fallback regex extraction for each field\n    const f = (key) => {\n      const m = confirmedMatch[1].match(new RegExp(key + '[\"\\\\s]*:\\\\s*[\"\\']?([^\\'\"\\},]+)', 'i'));\n      return m ? m[1].trim() : '';\n    };\n    orderData = {\n      product:  f('product'),\n      quantity: f('quantity'),\n      name:     f('name'),\n      phone:    f('phone'),\n      address:  f('address'),\n      total:    f('total')\n    };\n  }\n  // Strip the machine tag from the visible reply\n  cleanReply = cleanReply.replace(/ORDER_CONFIRMED:\\s*\\{[^\\}]+\\}/i, '').trim();\n}\n\n// ── 4b. ORDER_CANCELLED  [REQ-i] ──────────────────────\nelse if (/ORDER_CANCELLED/i.test(cleanReply)) {\n  intent = 'cancel';\n  status = 'cancelled';\n  cleanReply = cleanReply.replace(/ORDER_CANCELLED/i, '').trim();\n}\n\n// ── 4c. BOOKING_REQUEST ───────────────────────────────\nelse if (/BOOKING_REQUEST:/i.test(cleanReply)) {\n  intent = 'booking';\n  const bm = cleanReply.match(/BOOKING_REQUEST:\\s*(\\{[^\\}]+\\})/i);\n  if (bm) {\n    try {\n      const normalized = bm[1].replace(/(\\w+)\\s*:/g, '\"$1\":').replace(/:\\s*([^\"\\{\\}\\[\\],\\n]+)/g, (m, v) => ': \"' + v.trim() + '\"');\n      orderData = JSON.parse(normalized);\n    } catch (e) { orderData = { raw: bm[1] }; }\n    cleanReply = cleanReply.replace(/BOOKING_REQUEST:\\s*\\{[^\\}]+\\}/i, '').trim();\n  }\n}\n\n// ── 4d. Keyword fallback for in-progress turns ────────\nelse {\n  const lower = cleanReply.toLowerCase();\n  if (lower.includes('appointment') || lower.includes('booking') || lower.includes('schedule')) {\n    intent = 'booking';\n  } else if (lower.includes('order') || lower.includes('purchase') || lower.includes('buy')) {\n    intent = 'order';\n  }\n}\n\n// ── 5. Token usage forwarded from previous node ───────\nconst tokenUsage = raw.tokenUsage ?? null;\n\n// ── 6. Return clean structured data ──────────────────\nreturn {\n  json: {\n    reply:      cleanReply,\n    intent,\n    status,\n    orderData,          // null | { product, quantity, name, phone, address, total }\n    userMessage,\n    timestamp:  new Date().toISOString(),\n    sessionId,\n    tokenUsage\n  }\n};"
+      },
+      "id": "6246ae86-d21b-4376-a590-97801ce7186c",
+      "name": "Parse & Clean AI Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -672,
+        384
+      ],
+      "notes": "REQ-j: strips markdown/whitespace. REQ-l: extracts ORDER_CONFIRMED fields into separate keys. Produces { reply, intent, status, orderData, ... }."
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "booking",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "0e4b3226-b961-467b-95b7-48957745d6fc"
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "order",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "daeaaf11-240b-4772-a943-713c621c2e7e"
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "inquiry",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "f0687130-bebf-4062-ab8e-42814b44fcea"
+                  }
+                ],
+                "combinator": "and"
+              }
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 3
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.intent }}",
+                    "rightValue": "cancel",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "id": "43257c45-6fed-4f6d-a3a7-b67f847633ff"
+                  }
+                ],
+                "combinator": "and"
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "87e750e4-b4bd-48d0-af78-93e6de8eefde",
+      "name": "Route by Intent",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.4,
+      "position": [
+        -448,
+        352
+      ],
+      "notes": "REQ-d: routes to Booking / Order / Inquiry / Cancel branches independently."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.status }}",
+              "rightValue": "confirmed",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              },
+              "id": "f33cd714-80d9-4a7c-841b-626682feb58e"
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "2c4063d6-2c6d-4cac-bcc9-23f5fa064d60",
+      "name": "Confirmed? (Gate)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -224,
+        288
+      ],
+      "notes": "REQ-h: Only saves order rows after explicit customer confirmation (status = confirmed). Unconfirmed in-progress order turns pass through to response without saving."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "id-1",
+              "name": "Timestamp",
+              "value": "={{ $json.timestamp }}",
+              "type": "string"
+            },
+            {
+              "id": "id-2",
+              "name": "Session ID",
+              "value": "={{ $json.sessionId }}",
+              "type": "string"
+            },
+            {
+              "id": "id-3",
+              "name": "User Message",
+              "value": "={{ $json.userMessage }}",
+              "type": "string"
+            },
+            {
+              "id": "id-4",
+              "name": "AI Reply",
+              "value": "={{ $json.reply }}",
+              "type": "string"
+            },
+            {
+              "id": "id-5",
+              "name": "Intent",
+              "value": "booking",
+              "type": "string"
+            },
+            {
+              "id": "id-6",
+              "name": "Status",
+              "value": "={{ $json.status }}",
+              "type": "string"
+            },
+            {
+              "id": "id-7",
+              "name": "Order Data",
+              "value": "={{ $json.orderData ? JSON.stringify($json.orderData) : '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-8",
+              "name": "Product",
+              "value": "={{ $json.orderData?.product  ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-9",
+              "name": "Quantity",
+              "value": "={{ $json.orderData?.quantity ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-10",
+              "name": "Customer Name",
+              "value": "={{ $json.orderData?.name     ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-11",
+              "name": "Phone",
+              "value": "={{ $json.orderData?.phone    ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-12",
+              "name": "Address",
+              "value": "={{ $json.orderData?.address  ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-13",
+              "name": "Total",
+              "value": "={{ $json.orderData?.total    ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-14",
+              "name": "Prompt Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.promptTokens     ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-15",
+              "name": "Completion Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.completionTokens ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-16",
+              "name": "Total Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.totalTokens      ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-17",
+              "name": "Est Cost USD",
+              "value": "={{ $json.tokenUsage?.thisRequest?.estimatedCostUSD ?? 0 }}",
+              "type": "number"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "9ebfd47b-a554-483d-b5ef-d2102a672eab",
+      "name": "Prepare Booking Data",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        0,
+        0
+      ],
+      "notes": "REQ-e: booking branch handles its own data prep before merging to sheet."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "id-1",
+              "name": "Timestamp",
+              "value": "={{ $json.timestamp }}",
+              "type": "string"
+            },
+            {
+              "id": "id-2",
+              "name": "Session ID",
+              "value": "={{ $json.sessionId }}",
+              "type": "string"
+            },
+            {
+              "id": "id-3",
+              "name": "User Message",
+              "value": "={{ $json.userMessage }}",
+              "type": "string"
+            },
+            {
+              "id": "id-4",
+              "name": "AI Reply",
+              "value": "={{ $json.reply }}",
+              "type": "string"
+            },
+            {
+              "id": "id-5",
+              "name": "Intent",
+              "value": "order",
+              "type": "string"
+            },
+            {
+              "id": "id-6",
+              "name": "Status",
+              "value": "confirmed",
+              "type": "string"
+            },
+            {
+              "id": "id-7",
+              "name": "Order Data",
+              "value": "={{ $json.orderData ? JSON.stringify($json.orderData) : '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-8",
+              "name": "Product",
+              "value": "={{ $json.orderData?.product  ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-9",
+              "name": "Quantity",
+              "value": "={{ $json.orderData?.quantity ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-10",
+              "name": "Customer Name",
+              "value": "={{ $json.orderData?.name     ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-11",
+              "name": "Phone",
+              "value": "={{ $json.orderData?.phone    ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-12",
+              "name": "Address",
+              "value": "={{ $json.orderData?.address  ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-13",
+              "name": "Total",
+              "value": "={{ $json.orderData?.total    ?? '' }}",
+              "type": "string"
+            },
+            {
+              "id": "id-14",
+              "name": "Prompt Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.promptTokens     ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-15",
+              "name": "Completion Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.completionTokens ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-16",
+              "name": "Total Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.totalTokens      ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-17",
+              "name": "Est Cost USD",
+              "value": "={{ $json.tokenUsage?.thisRequest?.estimatedCostUSD ?? 0 }}",
+              "type": "number"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "78cbf9f5-cc99-46b4-9247-e80eab9ecc66",
+      "name": "Prepare Confirmed Order Data",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        0,
+        192
+      ],
+      "notes": "REQ-e, REQ-h, REQ-l: confirmed order branch — product/quantity/name/phone/address/total saved as individual columns, not dumped raw."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "id-1",
+              "name": "Timestamp",
+              "value": "={{ $json.timestamp }}",
+              "type": "string"
+            },
+            {
+              "id": "id-2",
+              "name": "Session ID",
+              "value": "={{ $json.sessionId }}",
+              "type": "string"
+            },
+            {
+              "id": "id-3",
+              "name": "User Message",
+              "value": "={{ $json.userMessage }}",
+              "type": "string"
+            },
+            {
+              "id": "id-4",
+              "name": "AI Reply",
+              "value": "={{ $json.reply }}",
+              "type": "string"
+            },
+            {
+              "id": "id-5",
+              "name": "Intent",
+              "value": "inquiry",
+              "type": "string"
+            },
+            {
+              "id": "id-6",
+              "name": "Status",
+              "value": "pending",
+              "type": "string"
+            },
+            {
+              "id": "id-7",
+              "name": "Order Data",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-8",
+              "name": "Product",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-9",
+              "name": "Quantity",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-10",
+              "name": "Customer Name",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-11",
+              "name": "Phone",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-12",
+              "name": "Address",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-13",
+              "name": "Total",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-14",
+              "name": "Prompt Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.promptTokens     ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-15",
+              "name": "Completion Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.completionTokens ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-16",
+              "name": "Total Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.totalTokens      ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-17",
+              "name": "Est Cost USD",
+              "value": "={{ $json.tokenUsage?.thisRequest?.estimatedCostUSD ?? 0 }}",
+              "type": "number"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "f4b1fdfb-468f-4f8c-84b7-94029e846453",
+      "name": "Prepare Inquiry Data",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        0,
+        576
+      ],
+      "notes": "REQ-e: inquiry branch handles its own data prep."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "id-1",
+              "name": "Timestamp",
+              "value": "={{ $json.timestamp }}",
+              "type": "string"
+            },
+            {
+              "id": "id-2",
+              "name": "Session ID",
+              "value": "={{ $json.sessionId }}",
+              "type": "string"
+            },
+            {
+              "id": "id-3",
+              "name": "User Message",
+              "value": "={{ $json.userMessage }}",
+              "type": "string"
+            },
+            {
+              "id": "id-4",
+              "name": "AI Reply",
+              "value": "={{ $json.reply }}",
+              "type": "string"
+            },
+            {
+              "id": "id-5",
+              "name": "Intent",
+              "value": "cancel",
+              "type": "string"
+            },
+            {
+              "id": "id-6",
+              "name": "Status",
+              "value": "cancelled",
+              "type": "string"
+            },
+            {
+              "id": "id-7",
+              "name": "Order Data",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-8",
+              "name": "Product",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-9",
+              "name": "Quantity",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-10",
+              "name": "Customer Name",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-11",
+              "name": "Phone",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-12",
+              "name": "Address",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-13",
+              "name": "Total",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-14",
+              "name": "Prompt Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.promptTokens     ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-15",
+              "name": "Completion Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.completionTokens ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-16",
+              "name": "Total Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.totalTokens      ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-17",
+              "name": "Est Cost USD",
+              "value": "={{ $json.tokenUsage?.thisRequest?.estimatedCostUSD ?? 0 }}",
+              "type": "number"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "7971ca38-aac3-4d46-9a9f-d79616529da9",
+      "name": "Prepare Cancellation Data",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        0,
+        768
+      ],
+      "notes": "REQ-i, REQ-k: cancellation logged with status = cancelled."
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "id-1",
+              "name": "Timestamp",
+              "value": "={{ $json.timestamp }}",
+              "type": "string"
+            },
+            {
+              "id": "id-2",
+              "name": "Session ID",
+              "value": "={{ $json.sessionId }}",
+              "type": "string"
+            },
+            {
+              "id": "id-3",
+              "name": "User Message",
+              "value": "={{ $json.userMessage }}",
+              "type": "string"
+            },
+            {
+              "id": "id-4",
+              "name": "AI Reply",
+              "value": "={{ $json.reply }}",
+              "type": "string"
+            },
+            {
+              "id": "id-5",
+              "name": "Intent",
+              "value": "order",
+              "type": "string"
+            },
+            {
+              "id": "id-6",
+              "name": "Status",
+              "value": "pending",
+              "type": "string"
+            },
+            {
+              "id": "id-7",
+              "name": "Order Data",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-8",
+              "name": "Product",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-9",
+              "name": "Quantity",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-10",
+              "name": "Customer Name",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-11",
+              "name": "Phone",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-12",
+              "name": "Address",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-13",
+              "name": "Total",
+              "value": "",
+              "type": "string"
+            },
+            {
+              "id": "id-14",
+              "name": "Prompt Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.promptTokens     ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-15",
+              "name": "Completion Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.completionTokens ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-16",
+              "name": "Total Tokens",
+              "value": "={{ $json.tokenUsage?.thisRequest?.totalTokens      ?? 0 }}",
+              "type": "number"
+            },
+            {
+              "id": "id-17",
+              "name": "Est Cost USD",
+              "value": "={{ $json.tokenUsage?.thisRequest?.estimatedCostUSD ?? 0 }}",
+              "type": "number"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "b71355b1-3219-4b9d-937d-1b6eb9d222bf",
+      "name": "Prepare Pending Order Data",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        0,
+        384
+      ],
+      "notes": "In-progress order turns (collecting fields / showing summary) — saved to Sheet with status = pending so every message is logged."
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "1xfy9bLnXnfjnEpgnprK8dsLnUu9DoyyElSBB-YDiSGs",
+          "mode": "list",
+          "cachedResultName": "Customer Relation Datasheet",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1xfy9bLnXnfjnEpgnprK8dsLnUu9DoyyElSBB-YDiSGs/edit?usp=drivesdk"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "gid=0",
+          "mode": "list",
+          "cachedResultName": "Sheet1",
+          "cachedResultUrl": "https://docs.google.com/spreadsheets/d/1xfy9bLnXnfjnEpgnprK8dsLnUu9DoyyElSBB-YDiSGs/edit#gid=0"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "Timestamp",
+              "displayName": "Timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Session ID",
+              "displayName": "Session ID",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "User Message",
+              "displayName": "User Message",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "AI Reply",
+              "displayName": "AI Reply",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Intent",
+              "displayName": "Intent",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Status",
+              "displayName": "Status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Order Data",
+              "displayName": "Order Data",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Prompt Tokens",
+              "displayName": "Prompt Tokens",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Completion Tokens",
+              "displayName": "Completion Tokens",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Total Tokens",
+              "displayName": "Total Tokens",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Est Cost BDT",
+              "displayName": "Est Cost BDT",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Product",
+              "displayName": "Product",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Quantity",
+              "displayName": "Quantity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Customer Name",
+              "displayName": "Customer Name",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Phone",
+              "displayName": "Phone",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Address",
+              "displayName": "Address",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Total",
+              "displayName": "Total",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "Est Cost USD",
+              "displayName": "Est Cost USD",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "id": "22c3c8c9-f5dc-4e8c-aa04-54e53e591eb6",
+      "name": "Save to Google Sheet",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.7,
+      "position": [
+        224,
+        384
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "FWvb7LUGqUDxvYm7",
+          "name": "Google Sheets account"
+        }
+      },
+      "notes": "ALL branches (booking / confirmed order / pending order / inquiry / cancel) merge here — every chat message is saved."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ══════════════════════════════════════════════════════════\n// Format Final Response\n// ══════════════════════════════════════════════════════════\n// This node is the TERMINAL node for the Chat Interface trigger.\n// n8n Chat UI reads the 'output' key from the last executed node\n// and displays it as the assistant reply bubble.\n//\n// For the Webhook trigger, this node also runs but the actual\n// HTTP response is sent by the downstream Send Response node.\n// ══════════════════════════════════════════════════════════\nconst src = $('Parse & Clean AI Response').item.json;\n\n// Always build the full structured shape\nconst result = {\n  // 'output' key → consumed by Chat Interface UI as the reply bubble\n  output:     src.reply,\n  // Full structured fields → consumed by webhook callers [REQ-m]\n  reply:      src.reply,\n  intent:     src.intent,\n  status:     src.status,\n  sessionId:  src.sessionId,\n  timestamp:  src.timestamp,\n  tokenUsage: src.tokenUsage?.thisRequest ?? null\n};\n\nreturn { json: result };"
+      },
+      "id": "e22a6264-e180-4128-ac04-ed5f14bbace5",
+      "name": "Format Final Response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        448,
+        384
+      ],
+      "notes": "Terminal node for Chat Interface — 'output' key is shown as the reply bubble. Also passes full { reply, intent, status } for webhook path."
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { reply: $json.reply, intent: $json.intent, status: $json.status, sessionId: $json.sessionId, timestamp: $json.timestamp, tokenUsage: $json.tokenUsage } }}",
+        "options": {}
+      },
+      "id": "be7e5928-e5b1-4207-816e-bc44a28eda87",
+      "name": "Send Response",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        672,
+        384
+      ],
+      "notes": "REQ-c: Webhook trigger only — sends clean { reply, intent, status, sessionId, timestamp, tokenUsage } JSON. Chat Interface does not use this node."
+    },
+    {
+      "parameters": {
+        "public": true,
+        "options": {}
+      },
+      "id": "09d8b0d5-c72b-4047-9832-96a30477acae",
+      "name": "Chat Interface",
+      "type": "@n8n/n8n-nodes-langchain.chatTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        -1696,
+        288
+      ],
+      "webhookId": "69735a9c-045a-4b18-8cb4-8a164352c7f9"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Receive Chat Message": {
+      "main": [
+        [
+          {
+            "node": "Batch Burst Messages (Wait Window)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Batch Burst Messages (Wait Window)": {
+      "main": [
+        [
+          {
+            "node": "AI Sales Assistant",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Chat Model": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "AI Sales Assistant",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Simple Memory": {
+      "ai_memory": [
+        [
+          {
+            "node": "AI Sales Assistant",
+            "type": "ai_memory",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "AI Sales Assistant": {
+      "main": [
+        [
+          {
+            "node": "Track Token Usage",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Track Token Usage": {
+      "main": [
+        [
+          {
+            "node": "Parse & Clean AI Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse & Clean AI Response": {
+      "main": [
+        [
+          {
+            "node": "Route by Intent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by Intent": {
+      "main": [
+        [
+          {
+            "node": "Prepare Booking Data",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Confirmed? (Gate)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Inquiry Data",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Cancellation Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Confirmed? (Gate)": {
+      "main": [
+        [
+          {
+            "node": "Prepare Confirmed Order Data",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Prepare Pending Order Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Booking Data": {
+      "main": [
+        [
+          {
+            "node": "Save to Google Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Confirmed Order Data": {
+      "main": [
+        [
+          {
+            "node": "Save to Google Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Pending Order Data": {
+      "main": [
+        [
+          {
+            "node": "Save to Google Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Inquiry Data": {
+      "main": [
+        [
+          {
+            "node": "Save to Google Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare Cancellation Data": {
+      "main": [
+        [
+          {
+            "node": "Save to Google Sheet",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save to Google Sheet": {
+      "main": [
+        [
+          {
+            "node": "Format Final Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Final Response": {
+      "main": [
+        [
+          {
+            "node": "Send Response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Chat Interface": {
+      "main": [
+        [
+          {
+            "node": "Batch Burst Messages (Wait Window)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": false
+  },
+  "versionId": "59817de2-bc57-4594-bcd8-316892272c87",
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "792658fafdb9f6b84d8462eda16c9d1ab69a57dcc0c9fbfd586b1935f95676cd"
+  },
+  "id": "gqKvLJwI779zbYcx5FdF3",
+  "tags": []
+}
