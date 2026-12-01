@@ -19,27 +19,9 @@ An intelligent, automated **AI Sales Assistant** built with **n8n** and powered 
 
 ---
 
-## 🏗️ Workflow Architecture
+## 🏗️ Workflow Architecture (Image)
 
-```text
-[Chat Interface] ──┐
-                   ├──► [Batch Burst Messages] ──► [AI Sales Assistant] ──► [Track Token Usage]
-[Webhook (POST)] ──┘                                 │              │
-                                              (Groq Model)   (Simple Memory)
-                                                                            │
-┌───────────────────────────────────────────────────────────────────────────┘
-▼
-[Parse & Clean AI Response] ──► [Route by Intent]
-                                   ├── 0 (Booking) ──────► [Prepare Booking Data] ─────────┐
-                                   ├── 1 (Order) ────────► [Confirmed? (Gate)]             │
-                                   │                         ├── True  ──► [Confirmed Order] ┼──► [Save to Google Sheet]
-                                   │                         └── False ──► [Pending Order]   │              │
-                                   ├── 2 (Inquiry) ──────► [Prepare Inquiry Data] ─────────┤              ▼
-                                   └── 3 (Cancellation) ─► [Prepare Cancellation Data] ────┘    [Format Final Response]
-                                                                                                          │
-                                                                                                          ▼
-                                                                                                   [Send Response]
-```
+<img width="1185" height="416" alt="nu8n" src="https://github.com/user-attachments/assets/1fa95380-0e18-45fd-a4ef-048ba23957e1" />
 
 ---
 
@@ -100,7 +82,6 @@ curl -X POST https://your-n8n-domain.com/webhook/your-webhook-path \
 ```text
 AI-Sales-Assistant-Workflow/
 ├── workflow.json        # Exported n8n workflow configuration
-├── nu8n.png             # Workflow architecture diagram
 └── README.md            # Project documentation
 ```
 
